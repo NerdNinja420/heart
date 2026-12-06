@@ -3,6 +3,8 @@
 Spins a heart on an SSD1306 OLED and counts frames over UART, running bare-metal on the RISC-V cores of a
 Raspberry Pi Pico 2 W. No SDK, just my own startup code and drivers.
 
+![Spinning heart on the OLED](demo/heart.gif)
+
 ## Wiring
 
 | Pin    |                 |
