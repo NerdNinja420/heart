@@ -23,6 +23,9 @@ void uart_putchar(char c);
 /* Read one character. Blocks until the RX FIFO has data. */
 char uart_getchar(void);
 
+/* Flush the uart buffer */
+void uart_flush(void);
+
 /* Format a string and transmit it followed by \r\n. Follows printf conventions.
  * Output is truncated to 255 characters. Floats require -u _printf_float at link time. */
 void uart_puts(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

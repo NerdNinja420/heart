@@ -1,6 +1,21 @@
+#include "startup.h"
+
 #include <stdint.h>
 
-#include "startup.h"
+#include "reg.h"
+
+/* Crystal oscillator registers. Page 560. */
+#define XOSC_BASE 0x40048000u
+#define XOSC_CTRL REG(XOSC_BASE + 0x00u)
+#define XOSC_STATUS REG(XOSC_BASE + 0x04u)
+
+/* Clock generator registers. Each clock has a CTRL, DIV and SELECTED register. Page 538. */
+#define CLOCKS_BASE 0x40010000u
+#define CLK_REF_CTRL REG(CLOCKS_BASE + 0x30u)
+#define CLK_REF_SELECTED REG(CLOCKS_BASE + 0x38u)
+#define CLK_SYS_CTRL REG(CLOCKS_BASE + 0x3cu)
+#define CLK_SYS_SELECTED REG(CLOCKS_BASE + 0x44u)
+#define CLK_PERI_CTRL REG(CLOCKS_BASE + 0x48u)
 
 /*
  * RP2350 Hazard3 (RV32IMAC) startup.
@@ -30,6 +45,7 @@ extern uint32_t _data_end;   /* VMA end of .data in SRAM */
 extern uint32_t _bss_start;  /* Start of .bss in SRAM */
 extern uint32_t _bss_end;    /* End of .bss in SRAM */
 extern uint32_t _stack_top;  /* Top of SRAM; loaded into sp by the entry stub */
+extern uint32_t _heap_limit; /* Maximum address heap can grow before interfering with stack */
 
 void _reset_handler(void);
 void _start_c(void);
@@ -144,15 +160,16 @@ void _start_c(void) {
      *    identical for both architectures  -  clocks belong to the chip, not to
      *    the processor socket.
      *
-     *   a) XOSC (0x40048000): FREQ_RANGE = 1-15 MHz (0xaa0), ENABLE = 0xfab. */
-    *(volatile uint32_t *)0x40048000u = (0xfabu << 12u) | 0xaa0u;
-    while (!(*(volatile uint32_t *)0x40048004u & 0x80000000u)); /* wait STABLE bit */
+     *   a) XOSC: start the 12 MHz crystal and wait until it is stable. */
+    XOSC_CTRL = (0xfabu << 12) |
+                0xaa0u; // ENABLE = 0xfab, the only value that turns it on. FREQ_RANGE = 1-15 MHz
+    while (!(XOSC_STATUS & (1u << 31))); // STABLE
 
-    /*   b) CLK_REF_CTRL (0x40010030): SRC = 2 (XOSC); poll SELECTED bit 2. */
-    *(volatile uint32_t *)0x40010030u = 2u;
-    while (!(*(volatile uint32_t *)0x40010038u & (1u << 2u)));
+    /*   b) clk_ref from XOSC. */
+    CLK_REF_CTRL = 2u; // SRC = 2: XOSC
+    while (!(CLK_REF_SELECTED & (1u << 2)));
 
-    /*   c) CLK_SYS_CTRL (0x4001003c): SRC = 0 (CLK_REF); poll SELECTED bit 0.
+    /*   c) clk_sys from clk_ref.
      *
      *      Reset value is SRC=1/AUXSRC=2, i.e. clk_sys off the ring oscillator,
      *      whose frequency is uncalibrated and temperature-dependent. Since
@@ -160,48 +177,29 @@ void _start_c(void) {
      *      the UART baud rate a guess. Both are glitchless muxes, hence the poll.
      *      12 MHz is also what the XIP QSPI divider was set up for by the boot
      *      ROM, so instruction fetch from flash keeps working across the switch. */
-    *(volatile uint32_t *)0x4001003cu = 0u;
-    while (!(*(volatile uint32_t *)0x40010044u & (1u << 0u)));
+    CLK_SYS_CTRL = 0u; // SRC = 0: clk_ref
+    while (!(CLK_SYS_SELECTED & (1u << 0)));
 
-    /*   d) CLK_PERI_CTRL (0x40010048): ENABLE (bit 11) = 1, AUXSRC = 0 (clk_sys). */
-    *(volatile uint32_t *)0x40010048u = 1u << 11u;
+    /*   d) clk_peri on, from clk_sys. */
+    CLK_PERI_CTRL = 1u << 11; // ENABLE. AUXSRC = 0: clk_sys
 
-    /* 6. Counters are inhibited out of reset; see cycle_counter_enable(). */
-    cycle_counter_enable();
+    /* 6. Start mcycle, the CPU's cycle counter. Bit 0 of mcountinhibit stops it and is set at
+     *    reset, so without this delay_ms() would never return. */
+    __asm__ volatile("csrci mcountinhibit, 1");
 
     main();
     while (1) __asm__ volatile("wfi"); /* trap if main() returns */
 }
 
+static uint8_t *heap_top = (uint8_t *)&_bss_end;
+
 /*
- * Cycle-counter timing. Declared in startup.h.
- *
- * mcountinhibit.CY (bit 0) gates mcycle and is SET at reset, so mcycle reads a
- * constant 0 until it is cleared - a delay loop written against it spins
- * forever. The RP2350 datasheet documents the CSR (3.8.7) but the reset value is
- * easy to miss; it was confirmed here over the debug port, halting twice 200 ms
- * apart and seeing mcycle unchanged at 0x00000000 both times.
+ * Bump allocator behind malloc(), which newlib's float printing needs. The heap starts right
+ * after .bss and stops at _heap_limit, which linker.ld leaves below the stack.
  */
-void cycle_counter_enable(void) {
-    __asm__ volatile("csrci mcountinhibit, 1");
-}
-
-uint32_t cycles(void) {
-    uint32_t c;
-    __asm__ volatile("csrr %0, mcycle" : "=r"(c));
-    return c;
-}
-
-void delay_ms(uint32_t ms) {
-    const uint32_t start = cycles();
-    const uint32_t target = ms * (CLK_SYS_HZ / 1000u);
-    while (cycles() - start < target);
-}
-
-/* newlib's vsnprintf pulls in _sbrk via libg_nano. We have no heap  -  return -1
- * to signal allocation failure. The linker requires the symbol; it is never called
- * at runtime since vsnprintf formats into a caller-supplied buffer. */
 void *_sbrk(int incr) {
-    (void)incr;
-    return (void *)-1;
+    if (heap_top + incr >= (uint8_t *)&_heap_limit) return (void *)-1;
+    uint8_t *temp = heap_top;
+    heap_top += incr;
+    return temp;
 }

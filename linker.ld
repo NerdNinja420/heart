@@ -124,6 +124,7 @@ SECTIONS {
      * ENTRY_POINT item so the boot ROM sets it too.
      */
     _stack_top = ORIGIN(SRAM) + LENGTH(SRAM);
+    _heap_limit = _stack_top - 16K;
 
     /*
      * Unwind tables for a freestanding binary that never throws and never
