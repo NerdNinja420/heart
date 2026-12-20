@@ -1,9 +1,11 @@
-#include <i2c.h>
-#include <inttypes.h>
-#include <oled.h>
-#include <rmath.h>
 #include <stdint.h>
-#include <uart.h>
+#include <stdio.h>
+
+#include "oled.h"
+#include "rmath.h"
+#include "startup.h"
+#include "text.h"
+#include "utils.h"
 
 // clang-format off
 static const uint8_t heart_bitmap[24][3] = {
@@ -86,26 +88,26 @@ static void draw_heart(const float y[3], float theta) {
     }
 }
 
-static void delay(void) {
-    for (volatile uint32_t i = 0; i < 3000000u; i++);
-}
-
 int main(void) {
     /* The rotation axis y: the z axis, pointing into the screen. */
     static const float axis[3] = {0.0f, 0.0f, 1.0f};
 
-    uart_init(115200);
-    i2c_init();
-    oled_init();
+    pico_init();
+    oled_test();
 
-    oled_fill();
-    oled_blit();
-    delay();
+    char buf[16];
+    uint32_t tenths = 0; /* FPS times 10: one decimal without soft-float printf */
+    uint32_t last = cycles();
 
     for (uint32_t n = 0;; n++) {
         oled_clear();
         draw_heart(axis, (float)(n % STEPS) * (TWO_PI / STEPS));
+        snprintf(buf, sizeof(buf), "%lu.%lu FPS", tenths / 10, tenths % 10);
+        text_draw_string(0, 0, buf);
         oled_blit();
-        uart_puts("frame %" PRIu32, n);
+
+        const uint32_t now = cycles();
+        tenths = 10 * CLK_SYS_HZ / (now - last);
+        last = now;
     }
 }
